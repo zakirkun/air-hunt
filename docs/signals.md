@@ -114,9 +114,12 @@ Calibrate with the replay harness: for each fired event, label outcome ("+20% wi
 | `VOLUME_SPIKE` | robust z >= 3 | WARN |
 | `PRICE_BREAKOUT` | price > rolling high with volume | WARN |
 | `LIQUIDITY_DROP` | liquidity <= -20% in window | CRIT |
-| `WHALE_BUY` | trade > 5x median notional | INFO |
+| `WHALE_BUY` | trade notional >= 5x rolling median AND >= $1000 | INFO |
+| `WHALE_SELL` | same, taker sold | WARN |
 | `HOLDER_SHIFT` | top-10 share delta > 10pp | WARN |
 | `HONEYPOT_RISK` | sell simulation fails after earlier pass | CRIT |
+
+Whale baseline is the **median**, not the mean, of the last 100 trades per coin: one whale must not raise the baseline enough to hide the next one. The absolute floor ($1000) stops dust markets with a dust median from alerting on every trade. Both are `SignalConfig` fields (`whale_multiplier`, `trade_window`, `min_trades`, `whale_min_usd`).
 
 ## Suppression - no alert spam
 

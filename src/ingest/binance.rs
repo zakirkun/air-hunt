@@ -9,7 +9,7 @@
 //! (public, no auth; 5 inbound msgs/s limit is per connection and we only
 //! subscribe once per connection).
 
-use crate::ingest::{Source, backoff};
+use crate::ingest::Source;
 use crate::model::{Candle, Coin, MarketEvent};
 use futures_util::StreamExt;
 use rust_decimal::Decimal;
@@ -55,23 +55,10 @@ impl Source for BinanceSpot {
     }
 
     async fn run(&self, tx: mpsc::Sender<MarketEvent>, cancel: CancellationToken) {
-        let mut attempt = 0u32;
-        loop {
-            if cancel.is_cancelled() {
-                return;
-            }
-            match self.session(&tx, &cancel).await {
-                Ok(()) => return, // cancelled cleanly
-                Err(e) => {
-                    attempt += 1;
-                    tracing::warn!(source = self.name(), %e, attempt, "stream error, reconnecting");
-                    tokio::select! {
-                        _ = tokio::time::sleep(backoff(attempt)) => {}
-                        _ = cancel.cancelled() => return,
-                    }
-                }
-            }
-        }
+        crate::ingest::ws_supervisor(self.name(), cancel.clone(), || {
+            self.session(&tx, &cancel)
+        })
+        .await;
     }
 }
 

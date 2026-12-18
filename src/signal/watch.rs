@@ -4,7 +4,7 @@
 //! `MarketEvent`s, get `Vec<Event>` back. No I/O, no clock reads, no
 //! global state - so a recorded session replays exactly.
 
-use crate::model::{Candle, Coin, Event, EventKind, MarketEvent};
+use crate::model::{Candle, Coin, Event, EventKind, MarketEvent, Side};
 use std::collections::VecDeque;
 
 /// Tunables for one watcher. Defaults are the documented starting points.
@@ -24,6 +24,16 @@ pub struct SignalConfig {
     pub min_bars: usize,
     /// Composite score threshold - below this, movement is recorded but not alerted.
     pub alert_threshold: u8,
+    /// A trade is a whale when its USD notional is at least this multiple of
+    /// the rolling median trade notional.
+    pub whale_multiplier: f64,
+    /// Trades kept for the whale baseline.
+    pub trade_window: usize,
+    /// Minimum trades in the window before the whale baseline is trusted.
+    pub min_trades: usize,
+    /// Absolute floor: trades below this many USD are never whales, no
+    /// matter the multiplier (dust market with a dust median).
+    pub whale_min_usd: f64,
 }
 
 impl Default for SignalConfig {
@@ -36,6 +46,10 @@ impl Default for SignalConfig {
             liquidity_drop_pct: -20.0,
             min_bars: 10,
             alert_threshold: 70,
+            whale_multiplier: 5.0,
+            trade_window: 100,
+            min_trades: 20,
+            whale_min_usd: 1_000.0,
         }
     }
 }
@@ -52,6 +66,8 @@ pub struct Watcher {
     coin: Coin,
     cfg: SignalConfig,
     candles: VecDeque<Candle>,
+    /// USD notional of recent trades - whale baseline.
+    trade_notionals: VecDeque<f64>,
     last_liquidity: Option<f64>,
     volume_armed: Armed,
     breakout_armed: Armed,
@@ -62,6 +78,7 @@ impl Watcher {
         Self {
             coin,
             candles: VecDeque::with_capacity(cfg.window + 1),
+            trade_notionals: VecDeque::with_capacity(cfg.trade_window + 1),
             cfg,
             last_liquidity: None,
             volume_armed: Armed::Yes,
@@ -80,8 +97,54 @@ impl Watcher {
         match ev {
             MarketEvent::Candle { candle, .. } => self.on_candle(candle, &mut out),
             MarketEvent::Liquidity { usd, ts, .. } => self.on_liquidity(decimal_to_f64(*usd), *ts, &mut out),
+            MarketEvent::Trade { side, price, qty, ts, .. } => {
+                self.on_trade(*side, decimal_to_f64(*price), decimal_to_f64(*qty), *ts, &mut out)
+            }
         }
         out
+    }
+
+    /// Whale detection: a trade whose USD notional is `whale_multiplier` times
+    /// the rolling median notional (and above an absolute floor).
+    ///
+    /// Median, not mean: one whale must not raise the baseline enough to hide
+    /// the next one. The current trade is compared against the window
+    /// *before* it is pushed.
+    fn on_trade(
+        &mut self,
+        side: crate::model::Side,
+        price: f64,
+        qty: f64,
+        ts: i64,
+        out: &mut Vec<Event>,
+    ) {
+        let notional = price * qty;
+        if notional <= 0.0 {
+            return;
+        }
+        if self.trade_notionals.len() >= self.cfg.min_trades {
+            let base = crate::signal::indicators::median(
+                &self.trade_notionals.iter().copied().collect::<Vec<f64>>(),
+            );
+            if notional >= self.cfg.whale_min_usd && notional >= base * self.cfg.whale_multiplier {
+                let kind = match side {
+                    crate::model::Side::Buy => EventKind::WhaleBuy,
+                    crate::model::Side::Sell => EventKind::WhaleSell,
+                };
+                out.push(self.event(
+                    kind,
+                    format!(
+                        "{side:?} ${notional:.0} ({:.1}x median ${base:.0})",
+                        if base > 0.0 { notional / base } else { f64::INFINITY }
+                    ),
+                    ts,
+                ));
+            }
+        }
+        self.trade_notionals.push_back(notional);
+        while self.trade_notionals.len() > self.cfg.trade_window {
+            self.trade_notionals.pop_front();
+        }
     }
 
     fn on_candle(&mut self, c: &Candle, out: &mut Vec<Event>) {
@@ -174,6 +237,7 @@ fn kind_name(k: EventKind) -> &'static str {
         EventKind::PriceBreakout => "price breakout",
         EventKind::LiquidityDrop => "liquidity drop",
         EventKind::WhaleBuy => "whale buy",
+        EventKind::WhaleSell => "whale sell",
         EventKind::HolderShift => "holder shift",
         EventKind::HoneypotRisk => "honeypot risk",
     }
@@ -238,5 +302,62 @@ mod tests {
         }
         let evs = w.on_event(&candle(2.5, 100.0, 3));
         assert!(evs.iter().any(|e| e.kind == EventKind::PriceBreakout), "{evs:?}");
+    }
+
+    fn trade(side: Side, price: f64, qty: f64, ts: i64) -> MarketEvent {
+        let d = |x: f64| Decimal::from_f64_retain(x).unwrap();
+        MarketEvent::Trade { coin: coin(), side, price: d(price), qty: d(qty), ts }
+    }
+
+    #[test]
+    fn whale_fires_on_large_trade_after_baseline() {
+        let cfg = SignalConfig { min_trades: 10, trade_window: 50, whale_min_usd: 100.0, ..Default::default() };
+        let mut w = Watcher::new(coin(), cfg);
+        // Baseline: 10 small $10 trades.
+        for i in 0..10 {
+            assert!(w.on_event(&trade(Side::Buy, 1.0, 10.0, i)).is_empty());
+        }
+        // $5000 buy = 500x median -> whale.
+        let evs = w.on_event(&trade(Side::Buy, 1.0, 5_000.0, 10));
+        assert_eq!(evs.len(), 1, "{evs:?}");
+        assert_eq!(evs[0].kind, EventKind::WhaleBuy);
+        // Sell side maps to WhaleSell.
+        let evs = w.on_event(&trade(Side::Sell, 1.0, 5_000.0, 11));
+        assert_eq!(evs[0].kind, EventKind::WhaleSell);
+    }
+
+    #[test]
+    fn whale_respects_absolute_floor() {
+        let cfg = SignalConfig { min_trades: 5, whale_min_usd: 1_000.0, ..Default::default() };
+        let mut w = Watcher::new(coin(), cfg);
+        for i in 0..5 {
+            w.on_event(&trade(Side::Buy, 1.0, 0.01, i)); // $0.01 baseline
+        }
+        // 100x median but only $1 -> below floor.
+        let evs = w.on_event(&trade(Side::Buy, 1.0, 1.0, 5));
+        assert!(evs.is_empty(), "{evs:?}");
+    }
+
+    #[test]
+    fn whale_needs_min_trades() {
+        let cfg = SignalConfig { min_trades: 10, ..Default::default() };
+        let mut w = Watcher::new(coin(), cfg);
+        // Big trade with no baseline yet -> no alert.
+        assert!(w.on_event(&trade(Side::Buy, 1.0, 100_000.0, 0)).is_empty());
+    }
+
+    #[test]
+    fn median_baseline_not_poisoned_by_whale() {
+        let cfg = SignalConfig { min_trades: 10, trade_window: 50, whale_min_usd: 100.0, ..Default::default() };
+        let mut w = Watcher::new(coin(), cfg);
+        for i in 0..10 {
+            w.on_event(&trade(Side::Buy, 1.0, 10.0, i));
+        }
+        // First whale raises the mean but not the median baseline.
+        let first = w.on_event(&trade(Side::Buy, 1.0, 5_000.0, 10));
+        assert_eq!(first.len(), 1);
+        // A second whale of the same size still fires.
+        let second = w.on_event(&trade(Side::Buy, 1.0, 5_000.0, 11));
+        assert_eq!(second.len(), 1, "{second:?}");
     }
 }

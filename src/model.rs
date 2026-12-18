@@ -42,19 +42,30 @@ pub enum MarketEvent {
     Candle { coin: Coin, candle: Candle },
     /// Current liquidity of the pair in USD.
     Liquidity { coin: Coin, usd: Decimal, ts: i64 },
+    /// One executed trade - the whale detector's input.
+    Trade { coin: Coin, side: Side, price: Decimal, qty: Decimal, ts: i64 },
+}
+
+/// Aggressor side of a trade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Side {
+    Buy,
+    Sell,
 }
 
 impl MarketEvent {
     pub fn coin(&self) -> &Coin {
         match self {
-            MarketEvent::Candle { coin, .. } | MarketEvent::Liquidity { coin, .. } => coin,
+            MarketEvent::Candle { coin, .. }
+            | MarketEvent::Liquidity { coin, .. }
+            | MarketEvent::Trade { coin, .. } => coin,
         }
     }
 
     pub fn ts(&self) -> i64 {
         match self {
             MarketEvent::Candle { candle, .. } => candle.ts,
-            MarketEvent::Liquidity { ts, .. } => *ts,
+            MarketEvent::Liquidity { ts, .. } | MarketEvent::Trade { ts, .. } => *ts,
         }
     }
 }
@@ -79,6 +90,7 @@ pub enum EventKind {
     PriceBreakout,
     LiquidityDrop,
     WhaleBuy,
+    WhaleSell,
     HolderShift,
     HoneypotRisk,
 }
@@ -99,6 +111,7 @@ impl EventKind {
             EventKind::PriceBreakout => "PRICE_BREAKOUT",
             EventKind::LiquidityDrop => "LIQUIDITY_DROP",
             EventKind::WhaleBuy => "WHALE_BUY",
+            EventKind::WhaleSell => "WHALE_SELL",
             EventKind::HolderShift => "HOLDER_SHIFT",
             EventKind::HoneypotRisk => "HONEYPOT_RISK",
         }
@@ -107,9 +120,10 @@ impl EventKind {
     pub fn default_severity(self) -> Severity {
         match self {
             EventKind::NewCoin | EventKind::WhaleBuy => Severity::Info,
-            EventKind::VolumeSpike | EventKind::PriceBreakout | EventKind::HolderShift => {
-                Severity::Warn
-            }
+            EventKind::VolumeSpike
+            | EventKind::PriceBreakout
+            | EventKind::HolderShift
+            | EventKind::WhaleSell => Severity::Warn,
             EventKind::LiquidityDrop | EventKind::HoneypotRisk => Severity::Crit,
         }
     }

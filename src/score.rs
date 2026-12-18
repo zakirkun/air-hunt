@@ -15,6 +15,7 @@ pub fn score_for(kind: EventKind, detail: &str) -> u8 {
         EventKind::HolderShift => 80,
         EventKind::PriceBreakout => 75,
         EventKind::VolumeSpike => 70,
+        EventKind::WhaleSell => 65,
         EventKind::NewCoin => 60,
         EventKind::WhaleBuy => 55,
     };

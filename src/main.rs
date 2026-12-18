@@ -73,6 +73,11 @@ async fn live(store: Store) -> Result<(), Box<dyn std::error::Error>> {
     let sources: Vec<tokio::task::JoinHandle<()>> = vec![
         ingest::spawn(BinanceSpot::new(), tx.clone(), cancel.child_token()),
         ingest::spawn(
+            ingest::binance_trades::BinanceTrades::new("SOLUSDT"),
+            tx.clone(),
+            cancel.child_token(),
+        ),
+        ingest::spawn(
             DexScreener::new(std::time::Duration::from_secs(30)),
             tx.clone(),
             cancel.child_token(),

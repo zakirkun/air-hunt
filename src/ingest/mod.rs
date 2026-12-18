@@ -3,6 +3,7 @@
 //! never knows where data came from.
 
 pub mod binance;
+pub mod binance_trades;
 pub mod dexscreener;
 
 use crate::model::MarketEvent;
@@ -36,6 +37,35 @@ pub fn spawn<S: Source>(src: S, tx: mpsc::Sender<MarketEvent>, cancel: Cancellat
 pub fn backoff(attempt: u32) -> std::time::Duration {
     let millis = (500u64.saturating_mul(1 << attempt.min(6))).min(30_000);
     std::time::Duration::from_millis(millis)
+}
+
+/// Reconnect loop shared by every WebSocket source.
+///
+/// `session` does one connection's lifetime: it returns `Ok(())` when
+/// cancelled and `Err` when the connection failed, after which this loop
+/// backs off and reconnects.
+pub async fn ws_supervisor<F, Fut>(name: &'static str, cancel: CancellationToken, mut session: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>>,
+{
+    let mut attempt = 0u32;
+    loop {
+        if cancel.is_cancelled() {
+            return;
+        }
+        match session().await {
+            Ok(()) => return, // cancelled cleanly
+            Err(e) => {
+                attempt += 1;
+                tracing::warn!(source = name, %e, attempt, "stream error, reconnecting");
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff(attempt)) => {}
+                    _ = cancel.cancelled() => return,
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
