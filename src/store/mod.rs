@@ -55,6 +55,10 @@ impl Store {
                 "trade",
                 serde_json::json!({ "side": format!("{side:?}"), "price": price, "qty": qty }).to_string(),
             ),
+            MarketEvent::Airdrop { amount, usd, source, .. } => (
+                "airdrop",
+                serde_json::json!({ "amount": amount, "usd": usd, "source": source }).to_string(),
+            ),
         };
         sqlx::query(
             "INSERT INTO market_events (ts, chain, address, symbol, kind, payload) VALUES ($1, $2, $3, $4, $5, $6)",

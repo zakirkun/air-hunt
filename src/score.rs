@@ -12,9 +12,11 @@ pub fn score_for(kind: EventKind, detail: &str) -> u8 {
     let base = match kind {
         EventKind::HoneypotRisk => 100,
         EventKind::LiquidityDrop => 95,
+        EventKind::StablecoinDepeg => 90,
         EventKind::HolderShift => 80,
         EventKind::PriceBreakout => 75,
         EventKind::VolumeSpike => 70,
+        EventKind::AirdropFound => 65,
         EventKind::WhaleSell => 65,
         EventKind::NewCoin => 60,
         EventKind::WhaleBuy => 55,

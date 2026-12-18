@@ -44,6 +44,9 @@ pub enum MarketEvent {
     Liquidity { coin: Coin, usd: Decimal, ts: i64 },
     /// One executed trade - the whale detector's input.
     Trade { coin: Coin, side: Side, price: Decimal, qty: Decimal, ts: i64 },
+    /// Tokens received without buying them - the airdrop watcher's input.
+    /// `usd` is the estimated value when a price is known.
+    Airdrop { coin: Coin, amount: Decimal, usd: Option<Decimal>, source: String, ts: i64 },
 }
 
 /// Aggressor side of a trade.
@@ -58,14 +61,17 @@ impl MarketEvent {
         match self {
             MarketEvent::Candle { coin, .. }
             | MarketEvent::Liquidity { coin, .. }
-            | MarketEvent::Trade { coin, .. } => coin,
+            | MarketEvent::Trade { coin, .. }
+            | MarketEvent::Airdrop { coin, .. } => coin,
         }
     }
 
     pub fn ts(&self) -> i64 {
         match self {
             MarketEvent::Candle { candle, .. } => candle.ts,
-            MarketEvent::Liquidity { ts, .. } | MarketEvent::Trade { ts, .. } => *ts,
+            MarketEvent::Liquidity { ts, .. }
+            | MarketEvent::Trade { ts, .. }
+            | MarketEvent::Airdrop { ts, .. } => *ts,
         }
     }
 }
@@ -93,6 +99,10 @@ pub enum EventKind {
     WhaleSell,
     HolderShift,
     HoneypotRisk,
+    /// Tokens arrived in a watched wallet.
+    AirdropFound,
+    /// Stablecoin drifted from its peg.
+    StablecoinDepeg,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -114,17 +124,21 @@ impl EventKind {
             EventKind::WhaleSell => "WHALE_SELL",
             EventKind::HolderShift => "HOLDER_SHIFT",
             EventKind::HoneypotRisk => "HONEYPOT_RISK",
+            EventKind::AirdropFound => "AIRDROP_FOUND",
+            EventKind::StablecoinDepeg => "STABLECOIN_DEPEG",
         }
     }
 
     pub fn default_severity(self) -> Severity {
         match self {
-            EventKind::NewCoin | EventKind::WhaleBuy => Severity::Info,
+            EventKind::NewCoin | EventKind::WhaleBuy | EventKind::AirdropFound => Severity::Info,
             EventKind::VolumeSpike
             | EventKind::PriceBreakout
             | EventKind::HolderShift
             | EventKind::WhaleSell => Severity::Warn,
-            EventKind::LiquidityDrop | EventKind::HoneypotRisk => Severity::Crit,
+            EventKind::LiquidityDrop
+            | EventKind::HoneypotRisk
+            | EventKind::StablecoinDepeg => Severity::Crit,
         }
     }
 }

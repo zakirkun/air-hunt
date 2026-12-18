@@ -2,6 +2,7 @@
 //! into one bounded channel. Sources own their reconnect loop; the engine
 //! never knows where data came from.
 
+pub mod airdrop;
 pub mod binance;
 pub mod binance_trades;
 pub mod dexscreener;

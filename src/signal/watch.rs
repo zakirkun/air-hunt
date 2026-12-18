@@ -34,6 +34,11 @@ pub struct SignalConfig {
     /// Absolute floor: trades below this many USD are never whales, no
     /// matter the multiplier (dust market with a dust median).
     pub whale_min_usd: f64,
+    /// Expected price for a pegged asset (stablecoin). `None` = not a
+    /// stablecoin, no peg check.
+    pub peg: Option<f64>,
+    /// Peg deviation in percent that counts as a depeg.
+    pub depeg_pct: f64,
 }
 
 impl Default for SignalConfig {
@@ -50,6 +55,40 @@ impl Default for SignalConfig {
             trade_window: 100,
             min_trades: 20,
             whale_min_usd: 1_000.0,
+            peg: None,
+            depeg_pct: 2.0,
+        }
+    }
+}
+
+impl SignalConfig {
+    /// Meme coin profile: fast and noisy. Lower thresholds because these
+    /// tokens move in minutes, higher absolute floors because the market is
+    /// full of dust. Pair with the safety gates before alerting.
+    pub fn meme() -> Self {
+        Self {
+            window: 15,
+            volume_z_threshold: 2.5,
+            breakout_roc_pct: 15.0,
+            liquidity_drop_pct: -30.0,
+            min_bars: 5,
+            whale_multiplier: 3.0,
+            whale_min_usd: 500.0,
+            ..Default::default()
+        }
+    }
+
+    /// Stablecoin profile: quiet. Peg check on, volume anomalies still fire
+    /// (a stablecoin's volume spike means redemption pressure, worth seeing).
+    pub fn stablecoin(peg: f64) -> Self {
+        Self {
+            peg: Some(peg),
+            depeg_pct: 2.0,
+            volume_z_threshold: 4.0,
+            breakout_roc_pct: 5.0,
+            liquidity_drop_pct: -15.0,
+            whale_multiplier: 10.0,
+            ..Default::default()
         }
     }
 }
@@ -71,6 +110,7 @@ pub struct Watcher {
     last_liquidity: Option<f64>,
     volume_armed: Armed,
     breakout_armed: Armed,
+    depeg_armed: Armed,
 }
 
 impl Watcher {
@@ -83,6 +123,7 @@ impl Watcher {
             last_liquidity: None,
             volume_armed: Armed::Yes,
             breakout_armed: Armed::Yes,
+            depeg_armed: Armed::Yes,
         }
     }
 
@@ -100,8 +141,36 @@ impl Watcher {
             MarketEvent::Trade { side, price, qty, ts, .. } => {
                 self.on_trade(*side, decimal_to_f64(*price), decimal_to_f64(*qty), *ts, &mut out)
             }
+            MarketEvent::Airdrop { amount, usd, source, ts, .. } => {
+                self.on_airdrop(*amount, *usd, source, *ts, &mut out)
+            }
         }
         out
+    }
+
+    /// Any token that lands in a watched wallet unprompted is news - fake
+    /// airdrops are also a phishing vector, hence "verify before interacting"
+    /// in the summary. `usd` is best-effort (price lookup may fail).
+    fn on_airdrop(
+        &mut self,
+        amount: rust_decimal::Decimal,
+        usd: Option<rust_decimal::Decimal>,
+        source: &str,
+        ts: i64,
+        out: &mut Vec<Event>,
+    ) {
+        if amount.is_zero() {
+            return;
+        }
+        let value = match usd {
+            Some(v) => format!("~${v:.2}"),
+            None => "value unknown".to_string(),
+        };
+        out.push(self.event(
+            EventKind::AirdropFound,
+            format!("received {amount} from {source} ({value}) - verify before interacting"),
+            ts,
+        ));
     }
 
     /// Whale detection: a trade whose USD notional is `whale_multiplier` times
@@ -199,6 +268,25 @@ impl Watcher {
             _ => {}
         }
 
+        // Stablecoin peg: fires on drift beyond `depeg_pct`, re-arms only
+        // when price returns within half the threshold (no flapping).
+        if let Some(peg) = self.cfg.peg {
+            let dev_pct = (cur_close / peg - 1.0) * 100.0;
+            match self.depeg_armed {
+                Armed::Yes if dev_pct.abs() >= self.cfg.depeg_pct => {
+                    self.depeg_armed = Armed::Fired;
+                    out.push(self.event(
+                        EventKind::StablecoinDepeg,
+                        format!("{cur_close:.4} vs peg {peg:.4} ({dev_pct:+.2}%)"),
+                        c.ts,
+                    ));
+                }
+                Armed::Fired if dev_pct.abs() < self.cfg.depeg_pct / 2.0 => {
+                    self.depeg_armed = Armed::Yes;
+                }
+                _ => {}
+            }
+        }
     }
 
     fn on_liquidity(&mut self, usd: f64, ts: i64, out: &mut Vec<Event>) {
@@ -240,6 +328,8 @@ fn kind_name(k: EventKind) -> &'static str {
         EventKind::WhaleSell => "whale sell",
         EventKind::HolderShift => "holder shift",
         EventKind::HoneypotRisk => "honeypot risk",
+        EventKind::AirdropFound => "airdrop",
+        EventKind::StablecoinDepeg => "stablecoin depeg",
     }
 }
 
@@ -359,5 +449,76 @@ mod tests {
         // A second whale of the same size still fires.
         let second = w.on_event(&trade(Side::Buy, 1.0, 5_000.0, 11));
         assert_eq!(second.len(), 1, "{second:?}");
+    }
+
+    #[test]
+    fn airdrop_always_reported_with_value_or_unknown() {
+        let mut w = Watcher::new(coin(), SignalConfig::default());
+        let d = |x: f64| Decimal::from_f64_retain(x).unwrap();
+        let priced = MarketEvent::Airdrop {
+            coin: coin(), amount: d(500.0), usd: Some(d(12.5)), source: "wallet So11...1112".into(), ts: 7,
+        };
+        let evs = w.on_event(&priced);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].kind, EventKind::AirdropFound);
+        assert!(evs[0].summary.contains("~$12.50"), "{}", evs[0].summary);
+        assert!(evs[0].summary.contains("verify before interacting"));
+
+        let unpriced = MarketEvent::Airdrop {
+            coin: coin(), amount: d(1.0), usd: None, source: "wallet x".into(), ts: 8,
+        };
+        let evs = w.on_event(&unpriced);
+        assert!(evs[0].summary.contains("value unknown"));
+    }
+
+    #[test]
+    fn zero_amount_airdrop_ignored() {
+        let mut w = Watcher::new(coin(), SignalConfig::default());
+        let ev = MarketEvent::Airdrop {
+            coin: coin(), amount: Decimal::ZERO, usd: None, source: "x".into(), ts: 1,
+        };
+        assert!(w.on_event(&ev).is_empty());
+    }
+
+    #[test]
+    fn stablecoin_depeg_fires_crit_once_with_hysteresis() {
+        let mut w = Watcher::new(coin(), SignalConfig::stablecoin(1.0));
+        // Feed flat 1.00 baseline.
+        for i in 0..15 {
+            assert!(w.on_event(&candle(1.0, 1e6, i)).is_empty(), "bar {i}");
+        }
+        // 2.5% off peg -> depeg.
+        let evs = w.on_event(&candle(0.975, 1e6, 15));
+        let depeg: Vec<_> = evs.iter().filter(|e| e.kind == EventKind::StablecoinDepeg).collect();
+        assert_eq!(depeg.len(), 1, "{evs:?}");
+        assert_eq!(depeg[0].severity, Severity::Crit);
+        // Still off peg -> no re-fire.
+        let evs = w.on_event(&candle(0.97, 1e6, 16));
+        assert!(evs.iter().all(|e| e.kind != EventKind::StablecoinDepeg), "{evs:?}");
+        // Back near peg re-arms, then a new depeg fires.
+        w.on_event(&candle(1.0, 1e6, 17));
+        let evs = w.on_event(&candle(0.98, 1e6, 18));
+        assert!(evs.iter().any(|e| e.kind == EventKind::StablecoinDepeg), "{evs:?}");
+    }
+
+    #[test]
+    fn regular_coin_has_no_peg_check() {
+        let mut w = Watcher::new(coin(), SignalConfig::default());
+        for i in 0..15 {
+            w.on_event(&candle(1.0, 100.0, i));
+        }
+        let evs = w.on_event(&candle(0.5, 100.0, 15));
+        assert!(evs.iter().all(|e| e.kind != EventKind::StablecoinDepeg));
+    }
+
+    #[test]
+    fn meme_preset_is_more_sensitive_than_default() {
+        let m = SignalConfig::meme();
+        let d = SignalConfig::default();
+        assert!(m.volume_z_threshold < d.volume_z_threshold);
+        assert!(m.min_bars < d.min_bars);
+        assert!(m.whale_multiplier < d.whale_multiplier);
+        assert_eq!(m.peg, None);
+        assert_eq!(SignalConfig::stablecoin(1.0).peg, Some(1.0));
     }
 }

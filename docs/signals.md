@@ -116,6 +116,8 @@ Calibrate with the replay harness: for each fired event, label outcome ("+20% wi
 | `LIQUIDITY_DROP` | liquidity <= -20% in window | CRIT |
 | `WHALE_BUY` | trade notional >= 5x rolling median AND >= $1000 | INFO |
 | `WHALE_SELL` | same, taker sold | WARN |
+| `AIRDROP_FOUND` | new or increased token amount in a watched wallet | INFO |
+| `STABLECOIN_DEPEG` | price drifts >= 2% from peg | CRIT |
 | `HOLDER_SHIFT` | top-10 share delta > 10pp | WARN |
 | `HONEYPOT_RISK` | sell simulation fails after earlier pass | CRIT |
 

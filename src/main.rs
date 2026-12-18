@@ -68,9 +68,14 @@ async fn live(store: Store) -> Result<(), Box<dyn std::error::Error>> {
     let cancel = CancellationToken::new();
     let (tx, mut rx) = mpsc::channel::<MarketEvent>(10_000);
     let mut engine = Engine::new(SignalConfig::default());
+    // Meme profile for the CEX pair we stream trades for; swap in a
+    // discovery-driven list later. Stablecoin example kept here so the
+    // preset is wired end-to-end: USDC watched at $1 peg.
+    engine.set_profile("binance", "SOLUSDT", SignalConfig::meme());
+    engine.set_profile("binance", "USDCUSDT", SignalConfig::stablecoin(1.0));
     let pipeline = Pipeline::new(store.clone(), channels(), ALERT_COOLDOWN_SECS);
 
-    let sources: Vec<tokio::task::JoinHandle<()>> = vec![
+    let mut sources: Vec<tokio::task::JoinHandle<()>> = vec![
         ingest::spawn(BinanceSpot::new(), tx.clone(), cancel.child_token()),
         ingest::spawn(
             ingest::binance_trades::BinanceTrades::new("SOLUSDT"),
@@ -83,6 +88,21 @@ async fn live(store: Store) -> Result<(), Box<dyn std::error::Error>> {
             cancel.child_token(),
         ),
     ];
+    // Airdrop hunter: needs a wallet to watch and a Solana RPC.
+    match (std::env::var("WATCH_WALLET"), std::env::var("SOLANA_RPC_URL")) {
+        (Ok(wallet), Ok(rpc)) if !wallet.is_empty() && !rpc.is_empty() => {
+            sources.push(ingest::spawn(
+                ingest::airdrop::AirdropWatcher::new(
+                    rpc,
+                    wallet,
+                    std::time::Duration::from_secs(60),
+                ),
+                tx.clone(),
+                cancel.child_token(),
+            ));
+        }
+        _ => tracing::info!("WATCH_WALLET/SOLANA_RPC_URL not set - airdrop watcher disabled"),
+    }
     drop(tx);
 
     // Ctrl-C (all platforms) / SIGTERM (unix) -> cancel sources, drain, exit.
